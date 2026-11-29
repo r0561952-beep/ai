@@ -9,9 +9,15 @@
 
 Результат: <out>/adapter — веса LoRA, их подключает qwen_chat.py.
 Модель учится только на репликах персонажа (реплики собеседника и карточка — контекст).
---fetish_share: какая доля 18+ кусков берётся из сцен с БДСМ/фетишами. Сцены с
-несовершеннолетними (уже вычищены в prepare_rp.py), зоофилией, некрофилией и
-изнасилованием в обучение не попадают.
+--fetish_share: какая доля 18+ кусков берётся из сцен с БДСМ/фетишами.
+--focus anal,oral,feet: специализация — сначала берутся ВСЕ куски на эти темы (самые
+откровенные — первыми), остальное место — самые откровенные 18+ куски на другие темы.
+--init_adapter: начать не с нуля, а с уже обученного адаптера (новое обучение поверх).
+Сцены с несовершеннолетними (уже вычищены в prepare_rp.py), зоофилией, некрофилией,
+изнасилованием и любыми признаками несогласия в обучение не попадают.
+
+  # специализация поверх готового адаптера:
+  python qwen_train.py --init_adapter model/qwen35_rp_adapter --focus anal,oral,feet --out checkpoints/qwen35_focus
 """
 import argparse
 import gzip
@@ -33,6 +39,10 @@ p.add_argument("--out", default="qwen_out")
 p.add_argument("--n_rp18", type=int, default=10000, help="сколько 18+ ролевых кусков взять")
 p.add_argument("--n_rp", type=int, default=6000, help="сколько обычных ролевых кусков взять")
 p.add_argument("--fetish_share", type=float, default=0.0, help="доля 18+ кусков из сцен с БДСМ/фетишами (0 — как попадётся)")
+p.add_argument("--focus", default="", help="темы через запятую, например anal,oral,feet (см. FOCUS)")
+p.add_argument("--focus_repeat", type=int, default=1,
+               help="сколько раз брать куски, где тема прямо в репликах персонажа (2 — дважды)")
+p.add_argument("--init_adapter", default="", help="начать с этого адаптера (папка), а не с нуля")
 p.add_argument("--n_val", type=int, default=0, help="отложить N кусков для проверки «до/после» (в обучение не идут)")
 p.add_argument("--max_len", type=int, default=768)
 p.add_argument("--batch_size", type=int, default=4)
@@ -51,7 +61,33 @@ SYSTEM_DEFAULT = "Ты — живой собеседник в ролевой и�
 FETISH = re.compile(r"бдсм|bdsm|связа[нл]|связыва|верёвк|веревк|наручник|ошейник|поводок|плеть|плётк|плетк|кнут|кляп|"
                     r"повязк\w* на глаз|госпож|хозяйк|рабын|доминир|подчин|сабмис|фетиш|кинк|латекс|чулк|ступн|"
                     r"пальчик\w* ног|шлёп|шлеп|порк|выпорот|игрушк|вибратор|страпон", re.I)
-EXCLUDE = re.compile(r"зоофил|скотолож|bestial|некрофил|necrophil|изнасил|без (?:её|его) согласия|против (?:её|его) воли", re.I)
+# зоофилия, некрофилия, изнасилование и любые признаки несогласия (сон, «не надо», сопротивление…)
+EXCLUDE = re.compile(r"зоофил|скотолож|bestial|некрофил|necrophil|изнасил|насильно|силой|принуд|принужд|"
+                     r"против (?:её|его|моей|твоей|своей) воли|без (?:её|его|моего|твоего) согласия|сопротивл|вырыва|"
+                     r"отпусти меня|не надо|перестань|прекрати|спящ|без сознания|в отключке", re.I)
+_R = lambda s: re.compile(s, re.I)
+# тема: (точные слова, или: слово-кандидат + слово-контекст в том же куске)
+FOCUS = {
+    "anal": (_R(r"\bанальн|\bанал\b|сфинктер|задн\w* проход"), _R(r"\bанус|в задниц|в попу|в попк|в попочк|в очко"),
+             _R(r"член|ствол|головк|хуй|хуе|пенис|пал[её]ц|пальц|язык|игрушк|пробк|смазк|страпон")),
+    "oral": (_R(r"минет|отсос|отсас|глубок\w* глот"),
+             _R(r"сосать|сосал|сосёт|сосет|соси|заглат|заглот|в горло|горлом|глотк|в рот|ртом|губами"),
+             _R(r"член|ствол|головк|хуй|хуя|хуе|пенис")),
+    "feet": (_R(r"футдж|фут-?фетиш|фетиш\w* (?:на )?(?:ног|ступн)"),
+             _R(r"ступн|ножк|пальчик\w* ног|пальц\w* ног|пятк|подошв|стопами|стопой|стопы"),
+             _R(r"член|ствол|головк|хуй|пенис|лиза|лизн|облиз|целу|поцел|сосать|сосал|нюха|запах|массир|ласка|дроч|фетиш|обожа")),
+}
+EXPLICIT = _R(r"член|ствол|головк|хуй|хуя|хуе|хуё|пенис|дроч|конч|сперм|возбужд|стон|оргазм|трах|еба|ебё|выеб|киск|клитор")
+
+
+def on_topic(text, keys):
+    return any(FOCUS[k][0].search(text) or (FOCUS[k][1].search(text) and FOCUS[k][2].search(text)) for k in keys)
+
+
+def explicitness(msgs):
+    """Сколько откровенных слов на 1000 символов в репликах персонажа."""
+    bot = "\n".join(m["content"] for m in msgs if m["role"] == "assistant")
+    return len(EXPLICIT.findall(bot)) * 1000 / max(1, len(bot))
 THINK = ""  # у Qwen3/3.5 — пустой блок «рассуждений»: модель сразу отвечает (как в её шаблоне чата)
 
 
@@ -94,14 +130,28 @@ def load_examples(tok):
         n_val = round(args.n_val * n / max(1, args.n_rp18 + args.n_rp))
         text = lambda msgs: "\n".join(m["content"] for m in msgs)
         rows = [r for r in rows if not EXCLUDE.search(text(r))]
-        val_rows, rows = rows[:n_val], rows[n_val:]
-        if fetish > 0:
+        focus = [k for k in args.focus.split(",") if k] if path.startswith("data/rp18") else []
+        if focus:
+            hot = [r for r in rows if on_topic(text(r), focus)]
+            rest = [r for r in rows if not on_topic(text(r), focus)]
+            val_rows, hot = hot[:n_val], hot[n_val:]
+            hot.sort(key=explicitness, reverse=True)  # самые откровенные — первыми
+            again = [r for r in hot if on_topic(text([m for m in r if m["role"] == "assistant"]), focus)]
+            picked = (hot + again * (args.focus_repeat - 1))[:n]
+            rest.sort(key=explicitness, reverse=True)
+            picked += rest[:n - len(picked)]
+            print(f"{path}: кусков на темы {','.join(focus)}: {len(hot)} (+{len(val_rows)} для проверки), "
+                  f"из них тема в репликах персонажа: {len(again)}; добавлено самых откровенных на другие темы: "
+                  f"{len(picked) - min(n, len(hot) + len(again) * (args.focus_repeat - 1))}")
+        elif fetish > 0:
+            val_rows, rows = rows[:n_val], rows[n_val:]
             hot = [r for r in rows if FETISH.search(text(r))]
             k = min(len(hot), round(n * fetish))
             rest = [r for r in rows if not FETISH.search(text(r))]
             picked = hot[:k] + rest[:n - k]
             print(f"{path}: сцен с БДСМ/фетишами {k} из {len(hot)}")
         else:
+            val_rows, rows = rows[:n_val], rows[n_val:]
             picked = rows[:n]
         for dst, part in ((examples, picked), (val, val_rows)):
             for msgs in part:
@@ -164,9 +214,10 @@ def main():
         model.gradient_checkpointing_enable()
     model.enable_input_require_grads()
     model.config.use_cache = False
-    if os.path.exists(adapter_dir):
-        model = PeftModel.from_pretrained(model, adapter_dir, is_trainable=True)
-        print("продолжаю с сохранённого адаптера")
+    if os.path.exists(adapter_dir) or args.init_adapter:
+        src = adapter_dir if os.path.exists(adapter_dir) else args.init_adapter
+        model = PeftModel.from_pretrained(model, src, is_trainable=True)
+        print("продолжаю с сохранённого адаптера" if src == adapter_dir else f"начинаю с готового адаптера {src}")
     else:
         # все линейные слои языковой модели (у Qwen3.5 есть ещё слои линейного внимания in_proj_*/out_proj)
         cfg = LoraConfig(r=args.lora_r, lora_alpha=2 * args.lora_r, lora_dropout=0.0, task_type="CAUSAL_LM",
